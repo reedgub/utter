@@ -108,3 +108,57 @@ final class HotkeyDetectorTests: XCTestCase {
         XCTAssertEqual(d.handle(.keyDown(keyCode: 96, flags: .fn, isRepeat: false)).signal, .pressed)
     }
 }
+
+final class HotkeyGateTests: XCTestCase {
+    private final class Box: @unchecked Sendable {
+        let lock = NSLock()
+        var signals: [HotkeySignal] = []
+        func add(_ s: HotkeySignal) { lock.lock(); signals.append(s); lock.unlock() }
+    }
+
+    func testForwardsSignalsAndSwallowDecision() {
+        let box = Box()
+        let gate = HotkeyGate(hotkey: try! Hotkey.parse("ctrl+option+space"), clock: { 42 }) { s, t in
+            XCTAssertEqual(t, 42)
+            box.add(s)
+        }
+        let flags: EventFlags = [.control, .option]
+        XCTAssertTrue(gate.handle(.keyDown(keyCode: 49, flags: flags, isRepeat: false)))
+        XCTAssertTrue(gate.handle(.keyUp(keyCode: 49, flags: [])))
+        // An ordinary space is never swallowed.
+        XCTAssertFalse(gate.handle(.keyDown(keyCode: 49, flags: [], isRepeat: false)))
+        XCTAssertFalse(gate.handle(.keyUp(keyCode: 49, flags: [])))
+        XCTAssertEqual(box.signals, [.pressed, .released])
+    }
+
+    func testDisabledPassesEverythingAndForgetsHeldKey() {
+        let box = Box()
+        let gate = HotkeyGate(hotkey: .modifier(.fn)) { s, _ in box.add(s) }
+        _ = gate.handle(.flagsChanged(keyCode: 63, flags: .fn))
+        gate.setEnabled(false)
+        XCTAssertFalse(gate.handle(.keyDown(keyCode: 0, flags: [], isRepeat: false)))
+        XCTAssertFalse(gate.handle(.flagsChanged(keyCode: 63, flags: [])))
+        gate.setEnabled(true)
+        // fn was "held" when disabled; that must not leak a release afterwards.
+        XCTAssertFalse(gate.handle(.flagsChanged(keyCode: 63, flags: [])))
+        XCTAssertEqual(box.signals, [.pressed])
+    }
+
+    func testChangingHotkeyResetsState() {
+        let box = Box()
+        let gate = HotkeyGate(hotkey: .modifier(.fn)) { s, _ in box.add(s) }
+        _ = gate.handle(.flagsChanged(keyCode: 63, flags: .fn))
+        gate.setHotkey(.modifier(.rightOption))
+        XCTAssertEqual(gate.hotkey, .modifier(.rightOption))
+        _ = gate.handle(.flagsChanged(keyCode: 63, flags: []))
+        XCTAssertEqual(box.signals, [.pressed])
+    }
+
+    func testConcurrentUseIsSafe() {
+        let gate = HotkeyGate(hotkey: .modifier(.fn)) { _, _ in }
+        DispatchQueue.concurrentPerform(iterations: 2_000) { i in
+            if i % 50 == 0 { gate.setEnabled(i % 100 != 0) }
+            _ = gate.handle(.flagsChanged(keyCode: 63, flags: i % 2 == 0 ? .fn : []))
+        }
+    }
+}

@@ -2,29 +2,42 @@ import CoreGraphics
 import Foundation
 import UtterCore
 
-/// A session-wide keyboard event tap on the main run loop.
+/// A session-wide keyboard event tap running on its own thread.
+///
+/// Every keystroke on the Mac waits for this callback before it reaches any
+/// app. So the tap never runs on the main thread, where window drawing,
+/// permission checks or settings reloads could make it wait: a delayed tap shows
+/// up as dropped letters and runs of repeated keys in whatever app you type in.
 ///
 /// Every event is passed on unchanged except the key events of a chord hotkey
 /// (so ctrl+option+space does not also type a space). Esc and modifier keys are
 /// only observed, so they still reach the app you are typing in.
-final class EventTap {
+final class EventTap: @unchecked Sendable {
     /// Set on events Utter posts itself (Cmd-V, typed text) so the tap ignores them.
     static let syntheticMarker: Int64 = 0x5574_7465_72 // "Utter"
 
-    /// Returns true to swallow the event.
-    typealias Handler = @MainActor (RawKeyEvent) -> Bool
+    /// Called on the tap thread. Returns true to swallow the event. Must be fast
+    /// and must never wait for the main thread.
+    typealias Handler = @Sendable (RawKeyEvent) -> Bool
 
-    var handler: Handler?
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private(set) var isListenOnly = false
+    private let lock = NSLock()
+    private var _handler: Handler?
+    private var port: CFMachPort?
+    private var runLoop: CFRunLoop?
+    private var listenOnly = false
 
-    var isRunning: Bool { tap != nil }
+    var handler: Handler? {
+        get { lock.lock(); defer { lock.unlock() }; return _handler }
+        set { lock.lock(); _handler = newValue; lock.unlock() }
+    }
+
+    var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return port != nil }
+    var isListenOnly: Bool { lock.lock(); defer { lock.unlock() }; return listenOnly }
 
     /// Fails until the app has been granted Accessibility (or at least Input Monitoring).
     @discardableResult
     func start() -> Bool {
-        if tap != nil { return true }
+        if isRunning { return true }
         let mask = (1 << CGEventType.keyDown.rawValue)
             | (1 << CGEventType.keyUp.rawValue)
             | (1 << CGEventType.flagsChanged.rawValue)
@@ -43,23 +56,57 @@ final class EventTap {
                 userInfo: refcon
             ) else { continue }
 
-            tap = port
-            isListenOnly = options == .listenOnly
-            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            self.source = source
-            CGEvent.tapEnable(tap: port, enable: true)
-            log.info("event tap started (\(self.isListenOnly ? "listen-only" : "active", privacy: .public))")
+            guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+                CFMachPortInvalidate(port)
+                continue
+            }
+
+            // Run the tap on a dedicated thread and wait until its run loop is up.
+            let ready = DispatchSemaphore(value: 0)
+            let thread = Thread { [weak self] in
+                let loop = CFRunLoopGetCurrent()
+                CFRunLoopAddSource(loop, source, .commonModes)
+                CGEvent.tapEnable(tap: port, enable: true)
+                self?.setRunLoop(loop)
+                ready.signal()
+                CFRunLoopRun()
+                // Stopped by stop(): tidy up on this thread.
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+            }
+            thread.name = "Utter event tap"
+            thread.qualityOfService = .userInteractive
+
+            lock.lock()
+            self.port = port
+            listenOnly = options == .listenOnly
+            lock.unlock()
+
+            thread.start()
+            ready.wait()
+            log.info("event tap started (\(options == .listenOnly ? "listen-only" : "active", privacy: .public)) on its own thread")
             return true
         }
         return false
     }
 
     func stop() {
-        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        tap = nil
-        source = nil
+        lock.lock()
+        let port = self.port
+        let loop = runLoop
+        self.port = nil
+        runLoop = nil
+        listenOnly = false
+        lock.unlock()
+
+        if let port {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+        }
+        if let loop { CFRunLoopStop(loop) }
+    }
+
+    private func setRunLoop(_ loop: CFRunLoop) {
+        lock.lock(); runLoop = loop; lock.unlock()
     }
 
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -67,8 +114,10 @@ final class EventTap {
 
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
-            // macOS disables a tap whose callback is slow; turn it back on.
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            // macOS disables a tap whose callback was slow; turn it back on.
+            lock.lock(); let port = self.port; lock.unlock()
+            if let port { CGEvent.tapEnable(tap: port, enable: true) }
+            log.error("event tap was disabled by macOS (\(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public)); re-enabled")
             return pass
         case .keyDown, .keyUp, .flagsChanged:
             break
@@ -77,6 +126,11 @@ final class EventTap {
         }
 
         if event.getIntegerValueField(.eventSourceUserData) == Self.syntheticMarker { return pass }
+
+        lock.lock()
+        let handler = _handler
+        let listenOnly = self.listenOnly
+        lock.unlock()
         guard let handler else { return pass }
 
         let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
@@ -92,9 +146,8 @@ final class EventTap {
             raw = .flagsChanged(keyCode: keyCode, flags: flags)
         }
 
-        // The tap's run loop source is on the main run loop, so this is the main thread.
-        let swallow = MainActor.assumeIsolated { handler(raw) }
-        return swallow && !isListenOnly ? nil : pass
+        let swallow = handler(raw)
+        return swallow && !listenOnly ? nil : pass
     }
 }
 

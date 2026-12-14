@@ -15,7 +15,14 @@ final class AppController: NSObject, NSApplicationDelegate {
     private(set) var settingsWarnings: [String] = []
 
     private var machine = DictationMachine()
-    private var detector = HotkeyDetector(hotkey: .modifier(.fn))
+    /// Hotkey state lives here, on the event tap's thread, not on the main actor.
+    private lazy var gate = HotkeyGate(hotkey: .modifier(.fn)) { [weak self] signal, uptime in
+        onMain { self?.handleSignal(signal, at: uptime) }
+    }
+    /// The hotkey as last configured, for display on the main thread.
+    private var hotkey: Hotkey = .modifier(.fn)
+    private var launchAtLoginEnabled = false
+    private var triedTapUpgrade = false
     private let recorder = AudioRecorder()
     private let tap = EventTap()
     private let pill = PillController()
@@ -39,10 +46,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     var isEnabled: Bool = UserDefaults.standard.object(forKey: "enabled") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: "enabled")
-            if !isEnabled {
-                detector.reset()
-                send(.reset)
-            }
+            gate.setEnabled(isEnabled)
+            if !isEnabled { send(.reset) }
             refreshIcon()
             refreshModel()
         }
@@ -63,7 +68,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             let level = AudioLevel.meter(rms: rms)
             onMain { self?.pill.setLevel(level) }
         }
-        tap.handler = { [unowned self] event in self.handleKeyEvent(event) }
+        gate.setEnabled(isEnabled)
+        let gate = self.gate
+        tap.handler = { event in gate.handle(event) }
 
         Permission.microphone.request()
         tap.start()
@@ -88,6 +95,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func showWindow() {
+        refreshLaunchAtLogin()
         refreshModel()
         window.show()
     }
@@ -143,7 +151,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// Without Accessibility the tap cannot start (or is listen-only) and Cmd-V
     /// cannot be sent.
     private var permissionsIncomplete: Bool {
-        !tap.isRunning || tap.isListenOnly || !Permission.accessibility.isGranted
+        !tap.isRunning || !Permission.accessibility.isGranted
     }
 
     /// Permissions get granted in System Settings while we are running. Poll and
@@ -153,17 +161,19 @@ final class AppController: NSObject, NSApplicationDelegate {
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
                 guard let self else { timer.invalidate(); return }
-                if self.tap.isListenOnly && Permission.accessibility.isGranted {
-                    // Upgrade to an active tap so chord keys can be swallowed.
+                if self.tap.isListenOnly && Permission.accessibility.isGranted && !self.triedTapUpgrade {
+                    // Upgrade to an active tap so chord keys can be swallowed. Once:
+                    // recreating the tap over and over would disturb typing.
+                    self.triedTapUpgrade = true
                     self.tap.stop()
                 }
-                self.tap.start()
+                if !self.tap.isRunning { self.tap.start() }
                 guard !self.permissionsIncomplete else { return }
                 timer.invalidate()
                 self.permissionTimer = nil
                 self.refreshIcon()
                 self.refreshModel()
-                self.pill.flash("Ready · hold \(self.detector.hotkey.displayName) to dictate")
+                self.pill.flash("Ready · hold \(self.hotkey.displayName) to dictate")
             }
         }
     }
@@ -194,21 +204,22 @@ final class AppController: NSObject, NSApplicationDelegate {
         keys = APIKeys(dotEnv: DotEnv.parse(envText), processEnvironment: ProcessInfo.processInfo.environment)
 
         do {
-            detector.hotkey = try Hotkey.parse(config.hotkey)
+            hotkey = try Hotkey.parse(config.hotkey)
         } catch {
             warnings.append("hotkey: \(error) · using fn")
-            detector.hotkey = .modifier(.fn)
+            hotkey = .modifier(.fn)
         }
+        gate.setHotkey(hotkey)
         if case .failure(let e) = Backends.transcriber(for: config, keys: keys) { warnings.append(e.description) }
         if case .failure(let e) = Backends.cleanup(for: config, keys: keys) { warnings.append(e.description) }
-        if case .chord = detector.hotkey, tap.isListenOnly {
+        if case .chord = hotkey, tap.isListenOnly {
             warnings.append("grant Accessibility so the hotkey's key is not also typed")
         }
 
         send(.reset)
         machine.timing = config.timing
         pill.isEnabled = config.showPill
-        pill.configure(hotkeyName: detector.hotkey.displayName, maxDuration: config.timing.maxDuration)
+        pill.configure(hotkeyName: hotkey.displayName, maxDuration: config.timing.maxDuration)
         settingsWarnings = warnings
         for w in warnings { log.warning("settings: \(w, privacy: .public)") }
         updateServer()
@@ -264,25 +275,34 @@ final class AppController: NSObject, NSApplicationDelegate {
         return "\(config.localModel) · \(server.summary)"
     }
 
-    /// Pushes current state into the window's model.
+    /// Pushes current state into the window's model. Only values that changed
+    /// are assigned: every assignment to a @Published property redraws the window.
     private func refreshModel() {
-        model.status = statusLine
-        model.isEnabled = isEnabled
-        model.config = config
-        model.warnings = settingsWarnings
+        func update<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppModel, T>, _ value: T) {
+            if model[keyPath: keyPath] != value { model[keyPath: keyPath] = value }
+        }
+        update(\.status, statusLine)
+        update(\.isEnabled, isEnabled)
+        update(\.config, config)
+        update(\.warnings, settingsWarnings)
         var permissions: [Permission: Bool] = [:]
         for p in Permission.allCases { permissions[p] = p.isGranted }
-        model.permissions = permissions
-        model.keysSaved = [
+        update(\.permissions, permissions)
+        update(\.keysSaved, [
             "GROQ_API_KEY": keys.groq != nil,
             "OPENAI_API_KEY": keys.openai != nil,
             "ANTHROPIC_API_KEY": keys.anthropic != nil,
-        ]
-        model.installedModels = LocalWhisper.installedModels()
-        model.engineStatus = engineStatus
-        model.lastRun = lastRun
-        model.launchAtLogin = SMAppService.mainApp.status == .enabled
-        model.openWindowOnLaunch = openWindowOnLaunch
+        ])
+        update(\.installedModels, LocalWhisper.installedModels())
+        update(\.engineStatus, engineStatus)
+        update(\.lastRun, lastRun)
+        update(\.launchAtLogin, launchAtLoginEnabled)
+        update(\.openWindowOnLaunch, openWindowOnLaunch)
+    }
+
+    /// Asks the system for the login item state. Not polled: it is an IPC call.
+    private func refreshLaunchAtLogin() {
+        launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
     }
 
     // MARK: Menu state
@@ -293,7 +313,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         if !isEnabled { return "Off" }
         switch machine.state {
         case .idle:
-            return "Ready · hold \(detector.hotkey.displayName) or double-tap for hands-free"
+            return "Ready · hold \(hotkey.displayName) or double-tap for hands-free"
         case .processing:
             return "Transcribing…"
         default:
@@ -328,18 +348,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     // MARK: Input
 
-    /// Called synchronously from the event tap. Must be quick: it only decides
-    /// whether to swallow the event and queues the real work.
-    private func handleKeyEvent(_ event: RawKeyEvent) -> Bool {
-        guard isEnabled else { return false }
-        let output = detector.handle(event)
-        if let signal = output.signal {
-            let now = ProcessInfo.processInfo.systemUptime
-            onMain { [weak self] in self?.handleSignal(signal, at: now) }
-        }
-        return output.swallow
-    }
-
+    /// Hotkey signals arrive here from the tap thread, in order, via the main queue.
     private func handleSignal(_ signal: HotkeySignal, at time: TimeInterval) {
         switch signal {
         case .pressed: send(.hotkeyPressed(at: time))
@@ -517,6 +526,7 @@ extension AppController: AppActions {
     func setLaunchAtLogin(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            refreshLaunchAtLogin()
         } catch {
             let alert = NSAlert()
             alert.messageText = "Could not change Launch at Login"
