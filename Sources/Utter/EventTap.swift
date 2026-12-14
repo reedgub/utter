@@ -64,7 +64,7 @@ final class EventTap: @unchecked Sendable {
             // Run the tap on a dedicated thread and wait until its run loop is up.
             let ready = DispatchSemaphore(value: 0)
             let thread = Thread { [weak self] in
-                let loop = CFRunLoopGetCurrent()
+                let loop: CFRunLoop = CFRunLoopGetCurrent()
                 CFRunLoopAddSource(loop, source, .commonModes)
                 CGEvent.tapEnable(tap: port, enable: true)
                 self?.setRunLoop(loop)
